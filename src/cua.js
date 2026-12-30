@@ -51,7 +51,7 @@ export class CuaClient {
     const init = await this.#rpc("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "opendive", version: "0.2.0" },
+      clientInfo: { name: "opendive", version: "0.3.0" },
     }, 30000);
     this.serverInstructions = init?.result?.instructions || "";
     this.#notify("notifications/initialized");

@@ -26,6 +26,19 @@ export class BrowserSession {
     return `${this.page.url()} — ${await this.page.title().catch(() => "")}`;
   }
 
+  // Selectors the model may emit: CSS (incl. aria-ref=e12), our generated
+  // role:<role>[name="<accessible name>"], or text:<string>.
+  resolve(page, selector) {
+    const s = String(selector);
+    if (s.startsWith("role:")) {
+      const m = s.match(/^role:([a-zA-Z]+)(?:\[name=(?:"([^"]*)"|([^\]]+))\])?$/);
+      if (!m) throw new Error(`bad role selector: ${s}`);
+      return page.getByRole(m[1], { name: m[2] ?? m[3], exact: false });
+    }
+    if (s.startsWith("text:")) return page.getByText(s.slice(5), { exact: false });
+    return page.locator(s);
+  }
+
   async act(cmd) {
     const page = this.page;
     if (!page) throw new Error("Browser not launched");
@@ -38,13 +51,13 @@ export class BrowserSession {
       }
       case "click": {
         if (!cmd.selector) throw new Error("click needs selector");
-        await page.locator(cmd.selector).first().click({ timeout: 8000 });
+        await this.resolve(page, cmd.selector).first().click({ timeout: 8000 });
         await page.waitForLoadState("domcontentloaded", { timeout: 8000 }).catch(() => {});
         return `Clicked ${cmd.selector}. Now at ${page.url()}`;
       }
       case "type": {
         if (!cmd.selector) throw new Error("type needs selector");
-        const loc = page.locator(cmd.selector).first();
+        const loc = this.resolve(page, cmd.selector).first();
         await loc.fill(String(cmd.text ?? ""), { timeout: 8000 });
         if (cmd.submit) await loc.press("Enter").catch(() => {});
         return `Typed into ${cmd.selector}.`;
@@ -65,17 +78,21 @@ export class BrowserSession {
       }
       case "press": {
         if (!cmd.key) throw new Error("press needs key");
-        if (cmd.selector) await page.locator(cmd.selector).first().press(String(cmd.key), { timeout: 8000 });
+        if (cmd.selector) await this.resolve(page, cmd.selector).first().press(String(cmd.key), { timeout: 8000 });
         else await page.keyboard.press(String(cmd.key));
         return `Pressed ${cmd.key}.`;
       }
       case "select": {
         if (!cmd.selector) throw new Error("select needs selector");
-        await page.locator(cmd.selector).first().selectOption(String(cmd.value ?? ""), { timeout: 8000 });
+        await this.resolve(page, cmd.selector).first().selectOption(String(cmd.value ?? ""), { timeout: 8000 });
         return `Selected ${cmd.value} in ${cmd.selector}.`;
       }
       case "read": {
         const title = await page.title().catch(() => "");
+        // ARIA snapshot refs (aria-ref=e12) are the robust selector: they are
+        // assigned by role/name in the accessibility tree and survive most
+        // re-renders that would break positional CSS paths.
+        const aria = await page.locator("body").ariaSnapshot().catch(() => "");
         const url = page.url();
         const text = await page.evaluate(() => {
           const pick = (sel) => [...document.querySelectorAll(sel)]
@@ -111,15 +128,27 @@ export class BrowserSession {
           const elements = [...document.querySelectorAll('a[href],button,input,select,textarea,[role="button"],[role="link"],[role="textbox"]')]
             .filter((el) => el.offsetParent !== null || el.getClientRects().length)
             .slice(0, 50)
-            .map((el) => ({
-              selector: selectorFor(el),
-              tag: el.tagName.toLowerCase(),
-              text: (el.innerText || el.value || el.getAttribute("placeholder") || el.getAttribute("aria-label") || "").trim().slice(0, 60),
-            }))
+            .map((el) => {
+              const text = (el.innerText || el.value || el.getAttribute("placeholder") || el.getAttribute("aria-label") || "").trim().slice(0, 60);
+              const type = (el.getAttribute("type") || "").toLowerCase();
+              const role = el.getAttribute("role")
+                || (el.tagName === "BUTTON" || (el.tagName === "INPUT" && ["button", "submit", "reset"].includes(type)) ? "button"
+                : el.tagName === "A" ? "link"
+                : el.tagName === "SELECT" ? "combobox"
+                : el.tagName === "TEXTAREA" || el.tagName === "INPUT" ? "textbox"
+                : null);
+              return {
+                selector: selectorFor(el),
+                // getByRole(role, {name}) — resolved by accessible name, survives CSS-path churn.
+                roleSelector: role && text ? `role:${role}[name="${text.replace(/"/g, "")}"]` : null,
+                tag: el.tagName.toLowerCase(),
+                text,
+              };
+            })
             .filter((e) => e.selector);
           return { headings, links, elements, body };
         });
-        return JSON.stringify({ url, title, ...text });
+        return JSON.stringify({ url, title, ...text, aria: aria.slice(0, 4500) });
       }
       default:
         throw new Error(`Unknown action: ${cmd.action}`);

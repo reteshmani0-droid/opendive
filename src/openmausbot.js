@@ -10,7 +10,7 @@ export function health() {
   return {
     ok: true,
     agent: "opendive",
-    version: "0.2.0",
+    version: "0.3.0",
     model: process.env.OPENDIVE_MODEL || "gpt-4.1-mini",
     desktop: { available: Boolean(cua), binary: cua, allowed: desktopAllowed() },
     runningJobs: [...jobs.values()].filter((j) => j.status === "running").length,
@@ -66,6 +66,7 @@ export function createTaskServer({ run = runTask } = {}) {
         jobId: randomUUID(),
         goal, mode,
         status: "running",
+        steps: [],
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -73,7 +74,14 @@ export function createTaskServer({ run = runTask } = {}) {
 
       const task = (async () => {
         try {
-          job.result = await run(goal, { mode });
+          job.result = await run(goal, {
+            mode,
+            onStep: (entry) => {
+              job.steps.push(entry);
+              if (job.steps.length > 100) job.steps.splice(0, job.steps.length - 100);
+              job.updatedAt = new Date().toISOString();
+            },
+          });
           job.status = "done";
         } catch (err) {
           job.error = err.message;

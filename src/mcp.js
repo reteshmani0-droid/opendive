@@ -37,13 +37,24 @@ function toolResult(text, isError = false) {
   return { content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) };
 }
 
-export async function handleMessage(msg) {
+function emitProgress(progressToken, entry) {
+  if (!progressToken) return;
+  process.stdout.write(JSON.stringify({
+    jsonrpc: "2.0",
+    method: "notifications/progress",
+    params: { progressToken, progress: entry.step || 0, total: Number(process.env.OPENDIVE_MAX_STEPS || 0) || undefined, message: entry.action || "" },
+  }) + "\n");
+}
+
+// Caller (the bot) can pass params._meta.progressToken on tools/call and
+// gets a notifications/progress per agent step instead of silence.
+export async function handleMessage(msg, { onStep } = {}) {
   const { id, method, params } = msg;
   const isNotification = id === undefined || id === null;
   try {
     switch (method) {
       case "initialize":
-        return { protocolVersion: params?.protocolVersion || "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "opendive", version: "0.2.0" } };
+        return { protocolVersion: params?.protocolVersion || "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "opendive", version: "0.3.0" } };
       case "ping":
         return {};
       case "tools/list":
@@ -59,7 +70,11 @@ export async function handleMessage(msg) {
           if (mode === "desktop" && !desktopAllowed()) {
             return toolResult("Desktop mode is disabled. Set OPENDIVE_ALLOW_DESKTOP=1 in the OpenDive MCP server env (see README) to let OpenDive drive this desktop.", true);
           }
-          const result = await runTask(goal, { mode });
+          const progressToken = params?._meta?.progressToken;
+          const result = await runTask(goal, {
+            mode,
+            onStep: (entry) => { emitProgress(progressToken, entry); onStep?.(entry); },
+          });
           return toolResult(result);
         }
         return toolResult(`unknown tool: ${name}`, true);

@@ -19,8 +19,9 @@ Reply with ONLY one JSON object (no markdown) with one of these shapes:
 
 Rules:
 - Start by opening the most relevant URL.
-- Use "read" when you need to see the page. It lists interactive elements with ready-made selectors — reuse those exact selectors instead of inventing new ones.
-- Prefer the selectors from the last "read" observation; they are generated from the live DOM.
+- Use "read" when you need to see the page. It returns an ARIA snapshot (role/name tree) plus interactive elements with ready-made selectors.
+- Prefer each element's "roleSelector" (e.g. role:button[name="Save"]) — it resolves by accessible name via getByRole and survives re-renders that break CSS paths. Fall back to the listed CSS "selector", or text:<string>, when no roleSelector fits.
+- Re-"read" after navigation or a big DOM change; stale selectors time out loudly instead of clicking the wrong thing.
 - When the goal is complete, respond with action "done" and a clear result.
 - Do not ask the user questions. Make the best reasonable choice.`;
 
@@ -45,7 +46,7 @@ export function makeModelClient(injected) {
   };
 }
 
-export async function runAgent(goal, { client, browser } = {}) {
+export async function runAgent(goal, { client, browser, onStep } = {}) {
   const { client: model, model: modelName } = makeModelClient(client);
   const session = browser || new BrowserSession();
   const ownBrowser = !browser;
@@ -76,6 +77,7 @@ export async function runAgent(goal, { client, browser } = {}) {
       try { observation = await session.act(cmd); }
       catch (err) { observation = `Action error: ${err.message}`; }
       console.error(`[opendive] step ${step + 1}: ${cmd.action} -> ${String(observation).slice(0, 200)}`);
+      try { onStep?.({ step: step + 1, action: cmd.action, observation: String(observation).slice(0, 300), at: new Date().toISOString() }); } catch { /* progress is best-effort */ }
 
       messages.push({ role: "user", content: `Observation:\n${String(observation).slice(0, 6000)}\n\nNext JSON action:` });
     }
@@ -85,10 +87,34 @@ export async function runAgent(goal, { client, browser } = {}) {
   }
 }
 
-export async function runTask(goal, { mode = "browser" } = {}) {
-  if (mode === "desktop") return runDesktopAgent(goal);
-  if (mode === "browser") return runAgent(goal);
+export async function runTask(goal, { mode = "browser", onStep } = {}) {
+  if (mode === "desktop") return runDesktopAgent(goal, { onStep });
+  if (mode === "browser") return runAgent(goal, { onStep });
   throw new Error(`unknown mode: ${mode} (expected "browser" or "desktop")`);
+}
+
+// Voice in/out over the same OpenAI-compatible client (Whisper STT + TTS).
+// Mic capture itself is not bundled — record to a file (any recorder app)
+// and pass it in; see --voice in src/index.js.
+export async function transcribeAudio(filePath, { client } = {}) {
+  const { client: model } = makeModelClient(client);
+  const { createReadStream } = await import("node:fs");
+  const res = await model.audio.transcriptions.create({
+    model: process.env.OPENDIVE_STT_MODEL || "whisper-1",
+    file: createReadStream(filePath),
+  });
+  return String(res.text || "").trim();
+}
+
+export async function speakText(text, { client } = {}) {
+  const { client: model } = makeModelClient(client);
+  const res = await model.audio.speech.create({
+    model: process.env.OPENDIVE_TTS_MODEL || "tts-1",
+    voice: process.env.OPENDIVE_TTS_VOICE || "alloy",
+    input: String(text).slice(0, 4000),
+    response_format: "mp3",
+  });
+  return Buffer.from(await res.arrayBuffer());
 }
 
 export function desktopAllowed() {

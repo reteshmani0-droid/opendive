@@ -42,7 +42,23 @@ node src/index.js "Find the top story on https://news.ycombinator.com and summar
 node src/index.js --desktop "Open Notepad, type a haiku about the sea, save it as Desktop\haiku.txt"
 ```
 
-Desktop actions are logged to stderr (`[opendive:desktop] step N: …`) — that's your audit trail. Browser `read` observations include the live page's interactive elements with ready-made CSS selectors, which the model reuses instead of guessing.
+Desktop actions are logged to stderr (`[opendive:desktop] step N: …`) — that's your audit trail. Browser `read` observations include the live page's ARIA snapshot and interactive elements with ready-made selectors (`role:button[name="Save"]` via getByRole, or CSS), which the model reuses instead of guessing.
+
+### How the desktop loop stays accurate
+
+Pixels are the fallback, not the primary path:
+
+1. **`inspect`** returns the target window's accessibility tree with element tokens (`s0000000a:11`) — `click_token`/`type_token` act on those exact elements, so they can't miss by a few pixels. The loop auto-tracks the window from `launch`.
+2. **Background → foreground escalation is automatic**: if cua-driver reports a window ignores background input, the same action retries once with `delivery_mode: "foreground"` (the driver's own contract).
+3. **Done is verified**: before accepting `done`, a verifier call checks the claimed result against a fresh screenshot; if it says incomplete, the loop continues with what's missing (`OPENDIVE_VERIFY_DONE=0` disables, e.g. for your stub models).
+
+### Voice (recorded file in, spoken result out)
+
+```bash
+node src/index.js --voice goal.mp3 --desktop --speak
+```
+
+`--voice <file>` transcribes a recorded audio file (Whisper/STT model on your OpenAI-compatible endpoint, `OPENDIVE_STT_MODEL`) and uses it as the goal; `--speak` synthesizes the result to `opendive-result.mp3` (`OPENDIVE_TTS_MODEL`/`OPENDIVE_TTS_VOICE`). Mic capture and playback are not bundled — record with any recorder/OS tool, play the mp3 yourself.
 
 ## OpenMausBot integration
 
@@ -79,7 +95,9 @@ curl -X POST http://127.0.0.1:8787/task \
   -d '{"goal":"Go to https://example.com and tell me the page title","mode":"browser","callbackUrl":"http://127.0.0.1:9999/result"}'
 ```
 
-`POST /task` returns `202 { ok, jobId, status: "running" }` immediately — a task can take minutes, so it doesn't hold the HTTP request open. Poll `GET /jobs/<jobId>` until `status` is `done`/`error`, or pass a `callbackUrl` (POSTed `{ ok, jobId, goal, mode, result, error }` on completion, awaited before the job is marked finished). Add `"sync": true` for the old blocking behaviour (`200 { ok, result }`).
+`POST /task` returns `202 { ok, jobId, status: "running" }` immediately — a task can take minutes, so it doesn't hold the HTTP request open. Poll `GET /jobs/<jobId>` until `status` is `done`/`error` — the job object also carries a live `steps[]` log (`{step, action, observation, at}`) so a long task shows its progress, not silence. Or pass a `callbackUrl` (POSTed `{ ok, jobId, goal, mode, result, error }` on completion, awaited before the job is marked finished). Add `"sync": true` for the old blocking behaviour (`200 { ok, result }`).
+
+MCP callers can pass `params._meta.progressToken` on `tools/call` and receive a `notifications/progress` per agent step.
 
 `GET /health` returns `{ ok, agent: "opendive", model, desktop: { available, binary, allowed }, runningJobs }`.
 
@@ -103,12 +121,12 @@ Point an OpenMausBot automation/webhook at `POST http://<host>:8787/task` with a
 
 ## Honest limits
 
-- **No realtime voice.** Skydive is voice-first with a live audio loop; OpenDive takes text goals (CLI, webhook, or an OpenMausBot bot relaying speech-to-text). Adding a mic loop needs an STT/TTS stack this repo deliberately doesn't bundle yet.
+- **No realtime voice loop.** Skydive is live duplex audio; OpenDive does turn-based voice (`--voice` file → goal, `--speak` → mp3). A live mic loop needs platform capture/playback this repo deliberately doesn't bundle.
 - **Standalone cua-driver, not OpenMausBot's embedded pipe.** OpenMausBot's own computer use runs an app-owned embedded daemon (its permission prompt is OpenMausBot's). OpenDive spawns `cua-driver mcp` itself, which attaches to/starts a standalone daemon — same driver, same tools, different permission identity. On a machine where OpenMausBot is the app granting access, prefer giving the bot the MCP/`opendive_task` surface (Option A) with `OPENDIVE_ALLOW_DESKTOP=1` set by you, so the grant is explicit.
 - The model must be vision-capable for `--desktop` (screenshots are sent every step; older screenshots are dropped from context to bound cost).
 
 ## Tests
 
 ```bash
-npm test   # node --test: JSON-action parsing, HTTP jobs API, MCP stdio handshake
+npm test   # node --test: JSON-action parsing, HTTP jobs API (+step log), MCP stdio handshake, desktop inspect/token loop with foreground retry + done verification
 ```

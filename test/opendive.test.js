@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { extractJson } from "../src/agent.js";
+import { runDesktopAgent } from "../src/desktop.js";
 import { createTaskServer } from "../src/openmausbot.js";
 
 test("extractJson handles fences and surrounding text", () => {
@@ -28,7 +29,7 @@ test("http server: health, validation, async job + callback, sync compat", async
     req.on("end", () => { callbackBody = JSON.parse(d); res.writeHead(200); res.end("{}"); });
   });
   const cbUrl = await listen(callbackServer);
-  const server = createTaskServer({ run: async (goal, { mode }) => `did:${mode}:${goal}` });
+  const server = createTaskServer({ run: async (goal, { mode, onStep }) => { onStep?.({ step: 1, action: "read", observation: "ok", at: new Date().toISOString() }); return `did:${mode}:${goal}`; } });
   const base = await listen(server);
   try {
     const healthRes = await fetch(`${base}/health`);
@@ -56,6 +57,8 @@ test("http server: health, validation, async job + callback, sync compat", async
     }
     assert.equal(job.status, "done");
     assert.equal(job.result, "did:browser:hi");
+    assert.equal(job.steps.length, 1);
+    assert.equal(job.steps[0].action, "read");
     assert.equal(callbackBody.result, "did:browser:hi");
     assert.equal(callbackBody.jobId, jobId);
 
@@ -106,4 +109,68 @@ test("mcp stdio: initialize, tools/list, opendive_health without a model key", a
   } finally {
     proc.kill();
   }
+});
+
+test("desktop loop: inspect -> click_token, background->foreground retry, done verified", async () => {
+  const cuaCalls = [];
+  let clickAttempts = 0;
+  const fakeCua = {
+    async callTool(name, args = {}) {
+      cuaCalls.push({ name, args });
+      switch (name) {
+        case "start_session": case "end_session": return { text: "ok", structured: {} };
+        case "get_desktop_state": return {
+          text: "", image: { data: "AA==", mimeType: "image/png" },
+          structured: { capture_id: "cap1", screenshot_width: 800, screenshot_height: 600, screen_width: 800, screen_height: 600 },
+        };
+        case "list_windows": return {
+          text: '- Fake.exe (pid 42) "Fake" [window_id: 7]',
+          structured: { _legacy_windows: [{ pid: 42, window_id: 7, title: "Fake" }] },
+        };
+        case "get_window_state": return {
+          text: 'window_id=7 pid=42 snapshot_id=s0000000a\n- [1] Button "OK" [actions=[invoke]]',
+          structured: { pid: 42, window_id: 7, snapshot_id: "s0000000a", app_name: "Fake.exe", window_title: "Fake" },
+        };
+        case "click":
+          clickAttempts++;
+          if (clickAttempts === 1) throw new Error("background_unavailable: Chromium window ignores posted events");
+          return { text: "clicked", structured: {} };
+        default: return { text: "ok", structured: {} };
+      }
+    },
+    async close() {},
+  };
+
+  const replies = [
+    { action: "inspect", app: "Fake" },
+    { action: "click_token", token: "s0000000a:1" },
+    { action: "done", result: "clicked OK" },
+  ];
+  let mainCalls = 0;
+  const fakeModel = {
+    chat: { completions: { create: async ({ messages }) => {
+      if (JSON.stringify(messages).includes("verifying whether")) {
+        return { choices: [{ message: { content: JSON.stringify({ complete: true }) } }] };
+      }
+      const reply = replies[mainCalls++];
+      assert.ok(reply, "model called more times than scripted");
+      return { choices: [{ message: { content: JSON.stringify(reply) } }] };
+    } } },
+  };
+
+  const steps = [];
+  const result = await runDesktopAgent("click OK in Fake", { client: fakeModel, cua: fakeCua, onStep: (s) => steps.push(s) });
+  assert.equal(result, "clicked OK");
+
+  const stateCall = cuaCalls.find((c) => c.name === "get_window_state");
+  assert.equal(stateCall.args.pid, 42);
+  assert.equal(stateCall.args.window_id, 7);
+
+  const clicks = cuaCalls.filter((c) => c.name === "click");
+  assert.equal(clicks.length, 2, "background failure must retry exactly once, in foreground");
+  assert.equal(clicks[0].args.element_token, "s0000000a:1");
+  assert.equal(clicks[1].args.delivery_mode, "foreground");
+
+  assert.ok(steps.some((s) => s.action === "inspect"));
+  assert.ok(steps.some((s) => s.action === "verify_done"));
 });

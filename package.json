@@ -1,6 +1,6 @@
 {
   "name": "opendive",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "OpenDive - an operator-style computer-use agent that can connect to OpenMausBot",
   "type": "module",
   "bin": {
