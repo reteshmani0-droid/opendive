@@ -54,6 +54,26 @@ export class BrowserSession {
         await page.mouse.wheel(0, dir);
         return `Scrolled ${cmd.direction || "down"}.`;
       }
+      case "wait": {
+        const s = Math.min(10, Math.max(0, Number(cmd.seconds) || 1));
+        await page.waitForTimeout(s * 1000);
+        return `Waited ${s}s.`;
+      }
+      case "back": {
+        await page.goBack({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
+        return `Went back. Now at ${page.url()}`;
+      }
+      case "press": {
+        if (!cmd.key) throw new Error("press needs key");
+        if (cmd.selector) await page.locator(cmd.selector).first().press(String(cmd.key), { timeout: 8000 });
+        else await page.keyboard.press(String(cmd.key));
+        return `Pressed ${cmd.key}.`;
+      }
+      case "select": {
+        if (!cmd.selector) throw new Error("select needs selector");
+        await page.locator(cmd.selector).first().selectOption(String(cmd.value ?? ""), { timeout: 8000 });
+        return `Selected ${cmd.value} in ${cmd.selector}.`;
+      }
       case "read": {
         const title = await page.title().catch(() => "");
         const url = page.url();
@@ -68,7 +88,36 @@ export class BrowserSession {
             .filter(a => a.text && a.href && !a.href.startsWith("javascript:"))
             .slice(0, 40);
           const body = (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 3500);
-          return { headings, links, body };
+          const selectorFor = (el) => {
+            if (el.id) return `#${CSS.escape(el.id)}`;
+            const tid = el.getAttribute("data-testid");
+            if (tid) return `[data-testid="${tid}"]`;
+            const name = el.getAttribute("name");
+            if (name) return `${el.tagName.toLowerCase()}[name="${name}"]`;
+            const aria = el.getAttribute("aria-label");
+            if (aria) return `${el.tagName.toLowerCase()}[aria-label="${aria}"]`;
+            const ph = el.getAttribute("placeholder");
+            if (ph) return `${el.tagName.toLowerCase()}[placeholder="${ph}"]`;
+            let path = el.tagName.toLowerCase();
+            let node = el;
+            while (node.parentElement && node.parentElement !== document.body) {
+              node = node.parentElement;
+              const sibs = [...node.parentElement.children].filter((c) => c.tagName === node.tagName);
+              path = `${node.tagName.toLowerCase()}:nth-of-type(${sibs.indexOf(node) + 1}) > ${path}`;
+              if (path.length > 140) break;
+            }
+            return path;
+          };
+          const elements = [...document.querySelectorAll('a[href],button,input,select,textarea,[role="button"],[role="link"],[role="textbox"]')]
+            .filter((el) => el.offsetParent !== null || el.getClientRects().length)
+            .slice(0, 50)
+            .map((el) => ({
+              selector: selectorFor(el),
+              tag: el.tagName.toLowerCase(),
+              text: (el.innerText || el.value || el.getAttribute("placeholder") || el.getAttribute("aria-label") || "").trim().slice(0, 60),
+            }))
+            .filter((e) => e.selector);
+          return { headings, links, elements, body };
         });
         return JSON.stringify({ url, title, ...text });
       }
